@@ -1,4 +1,4 @@
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import pytest
 
@@ -16,7 +16,8 @@ def orch():
 @patch("epub_pipeline.pipeline.orchestrator.shutil")
 @patch("epub_pipeline.pipeline.orchestrator.tempfile")
 @patch("epub_pipeline.pipeline.orchestrator.os")
-def test_process_file_flow(mock_os, mock_temp, mock_shutil, mock_find, mock_epub_cls, orch):
+@pytest.mark.parametrize(("saved", "status"), [(True, "processed"), (False, "failed")])
+def test_process_file_flow(mock_os, mock_temp, mock_shutil, mock_find, mock_epub_cls, orch, saved, status):
     # Setup mocks
     mock_os.path.exists.return_value = True
     mock_os.path.basename.return_value = "book.epub"
@@ -54,7 +55,8 @@ def test_process_file_flow(mock_os, mock_temp, mock_shutil, mock_find, mock_epub
             "epub_pipeline.pipeline.orchestrator.sanitize_filename",
             side_effect=lambda x: x.lower().replace(" ", "_"),
         ):
-            orch.process_file("/data/book.epub")
+            with patch.object(orch.uploader, "process_file", return_value=saved):
+                assert orch.process_file("/data/book.epub") == status
 
     # Assertions
     # 1. Metadata updated
@@ -97,3 +99,42 @@ def test_process_directory(orch):
             with patch.object(orch, "process_file") as mock_process:
                 orch.process_directory("/data")
                 mock_process.assert_called_once()
+
+
+def test_directory_continues_after_failure(orch, tmp_path, capsys):
+    files = ["first.epub", "broken.epub", "skip.epub", "last.EPUB"]
+    results = ["processed", ValueError("invalid metadata"), "skipped", "processed"]
+    with patch("os.listdir", return_value=files), patch.object(orch, "process_file", side_effect=results) as process:
+        assert orch.process_directory(tmp_path) == 1
+
+    assert process.call_args_list == [call(str(tmp_path / name)) for name in files]
+    output = capsys.readouterr().out
+    assert "broken.epub: invalid metadata" in output
+    assert "2 processed, 1 failed, 1 skipped" in output
+
+
+def test_directory_counts_copy_failure_and_missing_metadata(orch, tmp_path, capsys):
+    (tmp_path / "empty.epub").touch()
+    with patch("os.listdir", return_value=["gone.epub", "empty.epub"]), patch(
+        "epub_pipeline.pipeline.orchestrator.EpubManager"
+    ) as manager:
+        manager.return_value.get_curated_metadata.return_value = None
+        assert orch.process_directory(tmp_path) == 1
+
+    output = capsys.readouterr().out
+    assert "gone.epub" in output
+    assert "0 processed, 1 failed, 1 skipped" in output
+
+
+def test_directory_propagates_interrupt(orch, tmp_path):
+    (tmp_path / "book.epub").touch()
+    with patch.object(orch, "process_file", side_effect=KeyboardInterrupt), pytest.raises(KeyboardInterrupt):
+        orch.process_directory(tmp_path)
+
+
+def test_directory_counts_unreadable_book(orch, tmp_path, capsys):
+    (tmp_path / "broken.epub").write_bytes(b"not a zip")
+    assert orch.process_directory(tmp_path) == 1
+    output = capsys.readouterr().out
+    assert "broken.epub:" in output
+    assert "0 processed, 1 failed, 0 skipped" in output
