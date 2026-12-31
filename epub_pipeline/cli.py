@@ -62,7 +62,8 @@ def main():
             if args.isbn:
                 Logger.error("--isbn is only supported for single files.")
                 sys.exit(1)
-            orchestrator.process_directory(target_path)
+            if orchestrator.process_directory(target_path):
+                sys.exit(1)
         else:
             Logger.error(f"Path not found: {target_path}")
     except KeyboardInterrupt:

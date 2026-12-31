@@ -1,6 +1,8 @@
 import os
 import shutil
 import tempfile
+from collections import Counter
+from typing import Literal
 
 import termcolor
 
@@ -35,30 +37,38 @@ class PipelineOrchestrator:
         self.interactive_fields = interactive_fields
         self.uploader = DriveUploader(enable_upload)
 
-    def process_directory(self, directory):
-        """Batch processes all EPUB files in a given directory."""
+    def process_directory(self, directory) -> int:
+        """Process every EPUB in the directory and return the number of failures."""
         if not os.path.exists(directory):
             Logger.error(f"Directory '{directory}' does not exist.")
-            return
+            return 1
 
         files = [f for f in os.listdir(directory) if f.lower().endswith(".epub")]
 
         if not files:
             Logger.warning(f"No standard .epub files found in '{directory}/'.")
-            return
+            return 0
 
         Logger.info(f"Starting Pipeline on {len(files)} files in '{directory}'...")
         print("-" * 60)
 
+        counts: Counter[str] = Counter()
         for f in files:
             path = os.path.join(directory, f)
             try:
-                self.process_file(path)
+                result = self.process_file(path)
             except Exception as e:
-                raise e
+                Logger.error(f"{f}: {e}")
+                result = "failed"
+            counts[result] += 1
             print("-" * 60)
 
-    def process_file(self, file_path, forced_isbn=None):
+        Logger.info(
+            f"Batch complete: {counts['processed']} processed, {counts['failed']} failed, {counts['skipped']} skipped."
+        )
+        return counts["failed"]
+
+    def process_file(self, file_path, forced_isbn=None) -> Literal["processed", "skipped", "failed"]:
         """
         Runs the full pipeline securely using a temporary workspace.
         Ensures the source file is never modified.
@@ -71,19 +81,19 @@ class PipelineOrchestrator:
             try:
                 shutil.copy2(file_path, working_path)
             except Exception as e:
-                Logger.error(f"Failed to copy file to temp dir: {e}")
-                return
+                Logger.error(f"{filename}: Failed to copy file to temp dir: {e}")
+                return "failed"
 
             try:
                 manager = EpubManager(working_path)
-            except Exception:
-                Logger.warning(f"Skipping (No Book): {filename}")
-                return
+            except Exception as e:
+                Logger.error(f"{filename}: {e}")
+                return "failed"
 
             meta = manager.get_curated_metadata()
             if not meta:
                 Logger.warning(f"Skipping (No Meta): {filename}")
-                return
+                return "skipped"
 
             if forced_isbn:
                 Logger.info(f"Using Forced ISBN: {forced_isbn}")
@@ -117,7 +127,7 @@ class PipelineOrchestrator:
                     Logger.info("No metadata changes selected. Continuing with local metadata.")
                 else:
                     Logger.warning("Skipping file (Metadata update rejected by user).")
-                    return
+                    return "skipped"
             else:
                 Logger.warning("No online match. Using local metadata for pipeline.")
 
@@ -130,7 +140,10 @@ class PipelineOrchestrator:
                 current_path = self._handle_conversion(current_path)
 
             # --- 6. Upload ---
-            self.uploader.process_file(current_path)
+            if not self.uploader.process_file(current_path):
+                Logger.error(f"{filename}: Could not save output.")
+                return "failed"
+            return "processed"
 
     def _should_save(self, confidence):
         if self.auto_save or confidence >= config.CONFIDENCE_THRESHOLD_HIGH:
